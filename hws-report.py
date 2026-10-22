@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -185,6 +186,9 @@ def discover_metrics(
     for group_name, group_val in sampler.items():
         if group_name in _META_KEYS or not isinstance(group_val, dict):
             continue
+        if group_name == "device_correlation_hints":
+            static_info.extend(_correlation_hint_rows(group_val))
+            continue
         for metric_name, node in group_val.items():
             if not isinstance(node, dict):
                 continue
@@ -204,6 +208,175 @@ def discover_metrics(
                     display = f"{display} {unit}"
                 static_info.append((group_name, metric_name, display))
     return time_series, static_info
+
+
+# ── HPE Cray PM counters ───────────────────────────────────────────────
+
+
+def _is_cray_device(device_id) -> bool:
+    return isinstance(device_id, str) and device_id.startswith("cray_pm_counters")
+
+
+def _cray_links(sampler: Dict) -> Dict[str, Any]:
+    """Parse a Cray sampler's device_correlation_hints into
+    {verified, note, links: [{accel, vendor, local_index, pci}, ...]}."""
+    hints = sampler.get("device_correlation_hints")
+    if not isinstance(hints, dict):
+        return {"verified": None, "note": "", "links": []}
+    links: List[Dict[str, Any]] = []
+    vendors = hints.get("gpu_vendors")
+    if isinstance(vendors, dict):
+        for vendor, vinfo in vendors.items():
+            gpus = vinfo.get("visible_gpus") if isinstance(vinfo, dict) else None
+            if not isinstance(gpus, list):
+                continue
+            for g in gpus:
+                if not isinstance(g, dict) or g.get("guessed_accel_index") is None:
+                    continue
+                links.append({
+                    "accel":       g.get("guessed_accel_index"),
+                    "vendor":      str(vendor),
+                    "local_index": g.get("local_index"),
+                    "pci":         g.get("pci_bus_id"),
+                })
+    return {"verified": hints.get("verified"), "note": str(hints.get("note", "") or ""),
+            "links": links}
+
+
+def _correlation_hint_rows(hints: Dict) -> List[Tuple[str, str, str]]:
+    """Static info rows for the nested device_correlation_hints group."""
+    g = "device_correlation_hints"
+    rows: List[Tuple[str, str, str]] = []
+    if "verified" in hints:
+        rows.append((g, "mapping verified", str(hints["verified"]).lower()))
+    if hints.get("note"):
+        rows.append((g, "mapping note", str(hints["note"])))
+    if "accel_indices_discovered" in hints:
+        rows.append((g, "accel indices", str(hints["accel_indices_discovered"])))
+    vendors = hints.get("gpu_vendors")
+    if isinstance(vendors, dict):
+        for vendor, vinfo in vendors.items():
+            if not isinstance(vinfo, dict):
+                continue
+            if "topology_count_mismatch" in vinfo:
+                rows.append((g, f"{vendor} topology mismatch",
+                             str(vinfo["topology_count_mismatch"]).lower()))
+            if vinfo.get("physical_pci_bus_ids") is not None:
+                rows.append((g, f"{vendor} PCI bus ids",
+                             ", ".join(str(x) for x in vinfo["physical_pci_bus_ids"])))
+    for ln in _cray_links({"device_correlation_hints": hints})["links"]:
+        pci = f" ({ln['pci']})" if ln["pci"] else ""
+        rows.append((g, f"accel{ln['accel']}",
+                     f"→ gpu_{ln['vendor']}_device_{ln['local_index']}{pci}"))
+    return rows
+
+
+def _match_vendor_device(vendor: str, local_index, pci, device_ids) -> Optional[str]:
+    """Find the vendor sampler id for a correlation hint: gpu_<vendor>_device_<idx>,
+    optionally followed by _<pci bus as decimal> (preferred when it matches)."""
+    pat = re.compile(rf"^gpu_{re.escape(vendor)}_device_{re.escape(str(local_index))}(?:_(\d+))?$")
+    cands = [(d, m) for d in device_ids for m in [pat.match(str(d))] if m]
+    if not cands:
+        return None
+    if len(cands) > 1 and isinstance(pci, str):
+        try:
+            bus = int(pci.split(":")[-2], 16)
+            for d, m in cands:
+                if m.group(1) is not None and int(m.group(1)) == bus:
+                    return d
+        except (ValueError, IndexError):
+            pass
+    return cands[0][0]
+
+
+def _cray_accel_lookup(docs: List[Dict[str, Any]]) -> Dict[Tuple[str, str], str]:
+    """(rank_str, vendor_device_id) -> display string of the guessed Cray accel counter."""
+    by_rank: Dict[str, List] = defaultdict(list)
+    device_ids: Dict[str, Set[str]] = defaultdict(set)
+    for rank, _key, sampler in iter_samplers(docs):
+        rank_str = str(rank) if rank is not None else "none"
+        dev = sampler.get("device_identification", "unknown")
+        device_ids[rank_str].add(dev)
+        if _is_cray_device(dev):
+            by_rank[rank_str].append(_cray_links(sampler))
+    out: Dict[Tuple[str, str], str] = {}
+    for rank_str, infos in by_rank.items():
+        for info in infos:
+            tag = "" if info["verified"] else " (unverified)"
+            for ln in info["links"]:
+                d = _match_vendor_device(ln["vendor"], ln["local_index"], ln["pci"],
+                                         device_ids[rank_str])
+                if d and (rank_str, d) not in out:
+                    out[(rank_str, d)] = f"accel{ln['accel']}_*{tag}"
+    return out
+
+
+def _cray_static_row(lookup, rank_str: str, device_id: str) -> List[Tuple[str, str, str]]:
+    v = lookup.get((rank_str, device_id))
+    return [("cray", "cray pm_counter", v)] if v else []
+
+
+def build_cray_info(sources: List[Dict[str, Any]], plots_js: List[Dict],
+                    compare_mode: bool) -> List[Dict[str, Any]]:
+    """One entry per Cray sampler for the Energy Dashboard, with the correlation
+    hints resolved to the devkeys used in plots_js."""
+    plot_keys = {(p["devkey"], p["group"], p["metric"]) for p in plots_js}
+    out: List[Dict[str, Any]] = []
+    for s in sources:
+        samplers = []
+        run_count: Dict[Tuple[str, str], int] = defaultdict(int)
+        device_ids: Dict[str, Set[str]] = defaultdict(set)
+        seen_compare: Set[Tuple[str, str]] = set()
+        for rank, _key, sampler in iter_samplers(s["docs"]):
+            dev = sampler.get("device_identification", "unknown")
+            rank_str = str(rank) if rank is not None else "none"
+            run_count[(rank_str, dev)] += 1
+            device_ids[rank_str].add(dev)
+            if _is_cray_device(dev):
+                if compare_mode:
+                    # build_compare_sections keeps the first occurrence per source.
+                    if (rank_str, dev) in seen_compare:
+                        continue
+                    seen_compare.add((rank_str, dev))
+                samplers.append((rank, rank_str, dev, run_count[(rank_str, dev)], sampler))
+
+        def devkey_of(rank_str, dev, run):
+            if compare_mode:
+                return _devkey(rank_str, dev)
+            if run_count[(rank_str, dev)] < run:
+                run = 1
+            return _devkey(rank_str, dev, run)
+
+        for rank, rank_str, dev, run, sampler in samplers:
+            devkey = devkey_of(rank_str, dev, run)
+            if not any((devkey, "power", m) in plot_keys for m in ("energy", "power")):
+                continue
+            startup = (sampler.get("general") or {}).get("startup")
+            node_key = startup.get("values") if isinstance(startup, dict) else None
+            if isinstance(node_key, list):
+                node_key = node_key[0] if node_key else None
+            info = _cray_links(sampler)
+            links = []
+            for ln in info["links"]:
+                vdev = _match_vendor_device(ln["vendor"], ln["local_index"], ln["pci"],
+                                            device_ids[rank_str])
+                links.append({
+                    "accel":        ln["accel"],
+                    "vendorDevice": vdev,
+                    "vendorDevkey": devkey_of(rank_str, vdev, run) if vdev else None,
+                    "pci":          ln["pci"],
+                })
+            out.append({
+                "sourceId": s["id"],
+                "rank":     rank_str,
+                "devkey":   devkey,
+                "device":   dev,
+                "nodeKey":  None if node_key is None else str(node_key),
+                "verified": info["verified"],
+                "note":     info["note"],
+                "links":    links,
+            })
+    return out
 
 
 # ── Unit conversion ────────────────────────────────────────────────────
@@ -998,6 +1171,17 @@ details[open] > summary.view-group-title::before { transform: rotate(90deg); }
 
 /* ── Energy Dashboard ── */
 .energy-dashboard-container { display: flex; flex-direction: column; gap: 1.5rem; }
+.energy-mode-bar { display: flex; flex-direction: column; gap: 0.4rem; }
+.energy-mode-toggle { display: inline-flex; align-self: flex-start; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; }
+.energy-mode-toggle button {
+  background: #fff; border: none; border-right: 1px solid #cbd5e1; padding: 0.4rem 0.9rem;
+  font-size: 0.8rem; color: #334155; cursor: pointer;
+}
+.energy-mode-toggle button:last-child { border-right: none; }
+.energy-mode-toggle button.active { background: #6081ff; color: #fff; }
+.energy-mode-toggle button:disabled { color: #cbd5e1; cursor: not-allowed; }
+.energy-mode-caption { font-size: 0.75rem; color: #64748b; line-height: 1.45; }
+.energy-mode-caption b { color: #b45309; }
 .energy-kpi-row { display: flex; gap: 1rem; flex-wrap: wrap; }
 .tab-spacer { flex: 1; min-width: 0.5rem; pointer-events: none; }
 .energy-kpi-tile {
@@ -1059,6 +1243,7 @@ _JS_TEMPLATE = """\
   var VIEWS = __VIEWS_JSON__;
   var SOURCES = __SOURCES_JSON__;
   var COMPARE_MODE = __COMPARE_MODE__;
+  var CRAY = __CRAY_JSON__;
   var _sourceById = {};
   SOURCES.forEach(function(s) { _sourceById[s.id] = s; });
   var _activeViewIdx = 0;
@@ -2205,7 +2390,8 @@ _JS_TEMPLATE = """\
     };
   }
 
-  function _buildEnergyKpiRow(stats) {
+  function _buildEnergyKpiRow(stats, opts) {
+    opts = opts || {};
     var row = document.createElement('div');
     row.className = 'energy-kpi-row';
 
@@ -2233,7 +2419,7 @@ _JS_TEMPLATE = """\
       return 'Highest instantaneous power sample. Observed on: ' + loc;
     }
 
-    var avgPowerTip = 'Sum of per-device average power. Approximates total system draw during the run.';
+    var avgPowerTip = opts.avgTip || 'Sum of per-device average power. Approximates total system draw during the run.';
 
 
     if (COMPARE_MODE && SOURCES.length > 1) {
@@ -2259,21 +2445,21 @@ _JS_TEMPLATE = """\
         col.appendChild(srcLbl);
         var c = _energyColStats(sStats);
         var fmt = _fmtEnergy(c.totalJ);
-        col.appendChild(makeTile(fmt.val, fmt.unit, 'Total Energy'));
+        col.appendChild(makeTile(fmt.val, fmt.unit, opts.totalLabel || 'Total Energy'));
         if (c.peakW != null)
           col.appendChild(makeTile(c.peakW.toFixed(1), 'W', 'Peak Power', peakTooltip(c)));
         if (c.totalAvgW != null)
-          col.appendChild(makeTile(c.totalAvgW.toFixed(1), 'W', 'Avg System Power', avgPowerTip));
+          col.appendChild(makeTile(c.totalAvgW.toFixed(1), 'W', opts.avgLabel || 'Avg System Power', avgPowerTip));
         row.appendChild(col);
       });
     } else {
       var c = _energyColStats(stats);
       var fmt = _fmtEnergy(c.totalJ);
-      row.appendChild(makeTile(fmt.val, fmt.unit, 'Total Energy (all devices)'));
+      row.appendChild(makeTile(fmt.val, fmt.unit, opts.totalLabel || 'Total Energy (all devices)'));
       if (c.peakW != null)
         row.appendChild(makeTile(c.peakW.toFixed(1), 'W', 'Peak Power Observed', peakTooltip(c)));
       if (c.totalAvgW != null)
-        row.appendChild(makeTile(c.totalAvgW.toFixed(1), 'W', 'Avg System Power', avgPowerTip));
+        row.appendChild(makeTile(c.totalAvgW.toFixed(1), 'W', opts.avgLabel || 'Avg System Power', avgPowerTip));
     }
     return row;
   }
@@ -2656,6 +2842,510 @@ _JS_TEMPLATE = """\
     _nudgeModebar(el);
   }
 
+  // ── Energy Dashboard: HPE Cray PM counters ───────────────────────────────
+  // Only reached when CRAY (injected) is non-empty; the vendor path above is
+  // untouched. Cray energy counters are cumulative since boot, so run energy is
+  // the counter delta. power.energy / power.power are whole-node values.
+
+  var _energyMode = 'vendor';  // 'vendor' | 'cray' | 'compare'; kept across tab switches
+  var _CRAY_COMP_RE = /^(accel|cpu|memory)(\\d*)_(energy|power)$/;
+
+  function _energyChartBlock(container, title) {
+    var block = document.createElement('div');
+    block.className = 'energy-chart-block';
+    var ttl = document.createElement('div');
+    ttl.className = 'energy-section-title';
+    ttl.textContent = title;
+    block.appendChild(ttl);
+    var plotEl = document.createElement('div');
+    plotEl.className = 'energy-plot-div';
+    block.appendChild(plotEl);
+    container.appendChild(block);
+    return plotEl;
+  }
+
+  function _energyModeBar(hasVendor) {
+    var bar = document.createElement('div');
+    bar.className = 'energy-mode-bar';
+    var tg = document.createElement('div');
+    tg.className = 'energy-mode-toggle';
+    [['vendor', 'Vendor API'], ['cray', 'Cray PM'], ['compare', 'Cray vs Vendor']].forEach(function(m) {
+      var b = document.createElement('button');
+      b.textContent = m[1];
+      if (_energyMode === m[0]) b.className = 'active';
+      if (!hasVendor && m[0] !== 'cray') {
+        b.disabled = true;
+        b.title = 'No vendor API power/energy samples in this report';
+      }
+      b.addEventListener('click', function() {
+        if (_energyMode === m[0]) return;
+        _energyMode = m[0];
+        applyView(_activeViewIdx);
+      });
+      tg.appendChild(b);
+    });
+    bar.appendChild(tg);
+    var unverified = CRAY.some(function(c) { return c.verified !== true && c.links.length; });
+    var cap = document.createElement('div');
+    cap.className = 'energy-mode-caption';
+    var txt = {
+      vendor: 'Vendor API samples per device (power_total_energy_consumed / power_usage). ' +
+              'HPE Cray PM counters are not included.',
+      cray: 'HPE Cray PM counters. Run energy = counter delta (last − first sample). ' +
+            '"node (total)" covers the whole node and includes all components; accelN / cpu / memory ' +
+            'are subsets; "other" = node − Σ components.',
+      compare: 'Cray PM counters vs vendor API. Node row: Cray node total vs Σ of all vendor devices ' +
+               'on the node\\'s ranks. accelN ↔ GPU pairing from device_correlation_hints' +
+               (unverified ? ' — <b>UNVERIFIED mapping</b>' : '') +
+               '. Time axes are each sampler\\'s own relative time.',
+    }[_energyMode];
+    cap.innerHTML = txt;
+    bar.appendChild(cap);
+    return bar;
+  }
+
+  function _plotTrace(p, sid) {
+    var ti = (COMPARE_MODE && p.sources) ? p.sources.indexOf(sid) : 0;
+    if (ti < 0) return null;
+    var tr = p.data[ti];
+    return (tr && tr.y && tr.y.length) ? tr : null;
+  }
+
+  function _counterDelta(y) {
+    var first = null, last = null;
+    for (var i = 0; i < y.length; i++) {
+      var v = y[i];
+      if (v == null || !isFinite(v)) continue;
+      if (first === null) first = v;
+      last = v;
+    }
+    if (first === null || last < first) return null;  // missing or counter reset
+    return last - first;
+  }
+
+  function _seriesStats(y) {
+    var s = 0, n = 0, mn = Infinity, mx = -Infinity;
+    y.forEach(function(v) {
+      if (v == null || !isFinite(v)) return;
+      s += v; n++;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    });
+    return n ? { avg: s / n, min: mn, max: mx } : null;
+  }
+
+  // One entry per physical node per source: ranks sharing a node report identical
+  // counters (same 'startup' timestamp), so they are merged.
+  function _crayNodes() {
+    var nodes = [], byKey = {};
+    CRAY.forEach(function(c) {
+      var k = c.sourceId + '|' + (c.nodeKey != null ? 'n' + c.nodeKey : 'd' + c.devkey);
+      var n = byKey[k];
+      if (!n) { n = byKey[k] = { c: c, sourceId: c.sourceId, ranks: [], links: [] }; nodes.push(n); }
+      else if (c.rank !== 'none' && parseInt(c.rank, 10) < parseInt(n.c.rank, 10)) n.c = c;
+      n.ranks.push(c.rank);
+      c.links.forEach(function(l) {
+        var lk = {};
+        Object.keys(l).forEach(function(k) { lk[k] = l[k]; });
+        lk.rank = c.rank;  // vendor device lives on the rank that reported the hint
+        n.links.push(lk);
+      });
+    });
+    nodes.forEach(function(n) {
+      if (n.ranks.length < 2) return;
+      n.links.forEach(function(l) {
+        if (l.vendorDevice) l.vendorDevice += ' @rank ' + l.rank;
+      });
+    });
+    return nodes;
+  }
+
+  function _computeCrayStats() {
+    var out = [];
+    _crayNodes().forEach(function(n) {
+      var c = n.c, sid = n.sourceId;
+      var series = {};  // 'node' | 'accel0' | 'cpu' | ... -> { energy: trace, power: trace }
+      PLOTS.forEach(function(p) {
+        if (p.devkey !== c.devkey || p.group !== 'power') return;
+        var name, kind;
+        if (p.metric === 'energy' || p.metric === 'power') { name = 'node'; kind = p.metric; }
+        else {
+          var m = _CRAY_COMP_RE.exec(p.metric);
+          if (!m) return;
+          name = m[1] + m[2]; kind = m[3];
+        }
+        var tr = _plotTrace(p, sid);
+        if (!tr) return;
+        (series[name] = series[name] || {})[kind] = tr;
+      });
+      // cpu_* is the aggregate of cpuN_* — keep only one of them.
+      if (Object.keys(series).some(function(k) { return /^cpu\\d+$/.test(k); })) delete series.cpu;
+      var accelLink = {};
+      n.links.forEach(function(l) { if (l.vendorDevkey) accelLink['accel' + l.accel] = l; });
+      var ranksTag = n.ranks.length > 1 ? ' (ranks ' + n.ranks.join(',') + ')' : '';
+      var compSum = 0, compHasE = false, nodeSt = null;
+      Object.keys(series).forEach(function(name) {
+        var s = series[name];
+        var e = s.energy ? _counterDelta(s.energy.y) : null;
+        var pw = s.power ? _seriesStats(s.power.y) : null;
+        if (e == null && !pw) return;
+        var link = accelLink[name] || null;
+        var st = {
+          devkey: c.devkey + '|' + name,
+          device: name === 'node' ? 'node (total)' + ranksTag
+                                  : name + (link ? ' ≈ ' + link.vendorDevice : ''),
+          rank: c.rank, sourceId: sid, totalEnergy: e,
+          avgPower: pw ? pw.avg : null, minPower: pw ? pw.min : null, maxPower: pw ? pw.max : null,
+          kind: name === 'node' ? 'node' : 'component', comp: name, ranks: n.ranks,
+          crayDevkey: c.devkey,
+          vendorDevkey: link ? link.vendorDevkey : null, vendorDevice: link ? link.vendorDevice : null,
+          powerTrace: s.power || null,
+        };
+        if (st.kind === 'node') nodeSt = st;
+        else if (e != null) { compSum += e; compHasE = true; }
+        out.push(st);
+      });
+      if (nodeSt && nodeSt.totalEnergy != null && compHasE) {
+        out.push({ devkey: c.devkey + '|other', device: 'other (node − components)',
+                   rank: c.rank, sourceId: sid, totalEnergy: nodeSt.totalEnergy - compSum,
+                   avgPower: null, minPower: null, maxPower: null,
+                   kind: 'other', comp: 'other', ranks: n.ranks });
+      }
+    });
+    return out;
+  }
+
+  function _buildCrayEnergy(container) {
+    var stats = _computeCrayStats();
+    var nodeStats = stats.filter(function(s) { return s.kind === 'node'; });
+    var compStats = stats.filter(function(s) { return s.kind !== 'node'; });
+    container.appendChild(_buildEnergyKpiRow(nodeStats, {
+      totalLabel: 'Total Node Energy (Cray)',
+      avgLabel: 'Avg Node Power (Cray)',
+      avgTip: 'Sum over nodes of the average Cray node power (power.power).',
+    }));
+    var hasMpi = stats.some(function(s) { return s.rank !== 'none'; });
+    var rankEl = hasMpi
+      ? _energyChartBlock(container, (COMPARE_MODE && SOURCES.length > 1)
+          ? 'Cray Node Energy by Rank'
+          : 'Cray Node Energy by Rank  (stacked by component)')
+      : null;
+    var energyEl = _energyChartBlock(container, 'Cray Energy by Counter');
+    var powerEl  = _energyChartBlock(container, 'Cray Power by Counter  (avg ± min/max W)');
+    // Stacking components + "other" adds up to the node total without double counting.
+    if (rankEl) _renderRankChart(rankEl, compStats.length ? compStats : nodeStats);
+    _renderEnergyBarChart(energyEl, stats, 'energy');
+    _renderEnergyBarChart(powerEl, stats.filter(function(s) { return s.kind !== 'other'; }), 'power');
+  }
+
+  function _buildCrayVsVendor(container) {
+    var crayStats = _computeCrayStats();
+    var vendorStats = _computeEnergyStats(
+      PLOTS.filter(function(p) { return p.group === 'power' && p.metric === 'power_total_energy_consumed'; }),
+      PLOTS.filter(function(p) { return p.group === 'power' && p.metric === 'power_usage'; }));
+    var hasMpi = crayStats.some(function(s) { return s.rank !== 'none'; });
+    var multiSrc = COMPARE_MODE && SOURCES.length > 1;
+    var srcList = multiSrc
+      ? SOURCES.filter(function(src) { return crayStats.some(function(s) { return s.sourceId === src.id; }); })
+      : [{ id: 's0', label: null, color: '#6081ff' }];
+
+    function agg(list) {
+      if (!list.length) return null;
+      var e = list.filter(function(s) { return s.totalEnergy != null; });
+      var p = list.filter(function(s) { return s.avgPower != null; });
+      return {
+        e: e.length ? e.reduce(function(a, s) { return a + s.totalEnergy; }, 0) : null,
+        avg: p.length ? p.reduce(function(a, s) { return a + s.avgPower; }, 0) / p.length : null,
+        min: p.length ? Math.min.apply(null, p.map(function(s) { return s.minPower; })) : null,
+        max: p.length ? Math.max.apply(null, p.map(function(s) { return s.maxPower; })) : null,
+      };
+    }
+    function rankTag(s) { return (hasMpi && s.rank !== 'none') ? '  (rank ' + s.rank + ')' : ''; }
+
+    // rows: { key, label }; vals[sid][key] = { cray, vendor } (agg objects or null)
+    var rows = [], rowSeen = {}, vals = {};
+    function addRow(key, label) { if (!rowSeen[key]) { rowSeen[key] = true; rows.push({ key: key, label: label }); } }
+    srcList.forEach(function(src) {
+      var v = vals[src.id] = {};
+      crayStats.forEach(function(cs) {
+        if (cs.sourceId !== src.id || cs.kind === 'other') return;
+        var vend = null;
+        if (cs.kind === 'node') {
+          // Vendor side of a node: all vendor devices on the ranks sharing it, summed.
+          var vs = vendorStats.filter(function(s) {
+            return s.sourceId === src.id && cs.ranks.indexOf(s.rank) >= 0;
+          });
+          if (vs.length) {
+            var ve = vs.filter(function(s) { return s.totalEnergy != null; });
+            var vp = vs.filter(function(s) { return s.avgPower != null; });
+            vend = {
+              e: ve.length ? ve.reduce(function(a, s) { return a + s.totalEnergy; }, 0) : null,
+              avg: vp.length ? vp.reduce(function(a, s) { return a + s.avgPower; }, 0) : null,
+              min: null, max: null,  // sum of per-device extremes is not meaningful
+            };
+          }
+          addRow(cs.devkey, 'node: Cray total ↔ Σ vendor' + rankTag(cs));
+        } else {
+          if (cs.vendorDevkey) {
+            vend = agg(vendorStats.filter(function(s) {
+              return s.sourceId === src.id && s.devkey === cs.vendorDevkey;
+            }));
+          }
+          addRow(cs.devkey, cs.comp + (cs.vendorDevice ? ' ↔ ' + cs.vendorDevice : '  (Cray only)') + rankTag(cs));
+        }
+        v[cs.devkey] = { cray: agg([cs]), vendor: vend };
+      });
+    });
+    // Node rows first, then components, ordered by rank.
+    rows.sort(function(a, b) {
+      var an = /\\|node$/.test(a.key) ? 0 : 1, bn = /\\|node$/.test(b.key) ? 0 : 1;
+      return an - bn || a.label.localeCompare(b.label, undefined, { numeric: true });
+    });
+
+    // ── KPIs ──
+    function tile(val, unit, label, tip) {
+      var t = document.createElement('div');
+      t.className = 'energy-kpi-tile' + (tip ? ' energy-kpi-tile--tip' : '');
+      if (tip) t.setAttribute('data-tip', tip);
+      var vEl = document.createElement('div');
+      vEl.className = 'energy-kpi-value';
+      vEl.innerHTML = val + '<span class="energy-kpi-unit"> ' + unit + '</span>';
+      t.appendChild(vEl);
+      var lEl = document.createElement('div');
+      lEl.className = 'energy-kpi-label';
+      lEl.textContent = label + (tip ? ' ⓘ' : '');
+      t.appendChild(lEl);
+      return t;
+    }
+    function pct(v) { return (v >= 0 ? '+' : '') + v.toFixed(1); }
+    var kpiRow = document.createElement('div');
+    kpiRow.className = 'energy-kpi-row';
+    srcList.forEach(function(src) {
+      var v = vals[src.id], nodeC = 0, nodeV = 0, pairC = 0, pairV = 0, nPairs = 0;
+      rows.forEach(function(r) {
+        var x = v[r.key];
+        if (!x) return;
+        if (/\\|node$/.test(r.key)) {
+          if (x.cray && x.cray.e != null) nodeC += x.cray.e;
+          if (x.vendor && x.vendor.e != null) nodeV += x.vendor.e;
+        } else if (x.cray && x.vendor && x.cray.e != null && x.vendor.e != null) {
+          pairC += x.cray.e; pairV += x.vendor.e; nPairs++;
+        }
+      });
+      var parent = kpiRow;
+      if (multiSrc) {
+        parent = document.createElement('div');
+        parent.className = 'energy-kpi-source-col';
+        var lbl = document.createElement('div');
+        lbl.className = 'energy-kpi-source-label';
+        lbl.style.borderColor = src.color; lbl.style.color = src.color;
+        var dot = document.createElement('span');
+        dot.className = 'src-dot'; dot.style.background = src.color;
+        lbl.appendChild(dot); lbl.appendChild(document.createTextNode(src.label));
+        parent.appendChild(lbl);
+        kpiRow.appendChild(parent);
+      }
+      var fc = _fmtEnergy(nodeC), fv = _fmtEnergy(nodeV);
+      parent.appendChild(tile(fc.val, fc.unit, 'Cray Node Energy'));
+      parent.appendChild(tile(fv.val, fv.unit, 'Σ Vendor Energy',
+        'Sum of vendor API energy of all devices on the ranks of the Cray node(s).'));
+      if (nodeC > 0)
+        parent.appendChild(tile((100 * nodeV / nodeC).toFixed(1), '%', 'Vendor Coverage',
+          'Σ vendor energy / Cray node energy. The rest is not seen by any vendor API (e.g. NIC, fans, VRM losses, uncovered CPUs/memory).'));
+      if (nPairs && pairC > 0)
+        parent.appendChild(tile(pct(100 * (pairV - pairC) / pairC), '%', 'Paired Δ Vendor vs Cray',
+          'Over ' + nPairs + ' correlated accelN ↔ GPU pair(s): (Σ vendor − Σ Cray) / Σ Cray.'));
+    });
+    container.appendChild(kpiRow);
+
+    // ── Grouped bars: Cray vs Vendor per row ──
+    var yLabels = rows.map(function(r) { return r.label; });
+    var leftMargin = Math.min(340, Math.max(160,
+      yLabels.reduce(function(m, l) { return Math.max(m, l.length * 7); }, 0)));
+    var chartH = Math.max(260, 30 * rows.length * Math.max(1, srcList.length) + 120);
+    var cfg = {
+      responsive: true, displayModeBar: true,
+      modeBarButtonsToRemove: ['select2d', 'lasso2d', 'autoScale2d', 'toImage'],
+      modeBarButtonsToAdd: [_dlBtnNoData], displaylogo: false,
+    };
+    function apiStyle(src, api) {
+      var col = multiSrc ? src.color : (api === 'cray' ? '#6081ff' : '#f97316');
+      var name = (multiSrc ? src.label + ' · ' : '') + (api === 'cray' ? 'Cray PM' : 'Vendor API');
+      var marker = { color: col };
+      if (api === 'vendor') {
+        // bgcolor must be explicit: in the default 'replace' fillmode it is transparent.
+        marker.pattern = { shape: '/', bgcolor: col, fgcolor: '#ffffff', solidity: 0.3 };
+        if (multiSrc) marker.opacity = 0.8;
+      }
+      return { name: name, marker: marker };
+    }
+    function delta(x, key) {
+      if (!x || !x.cray || !x.vendor || x.cray[key] == null || x.vendor[key] == null || !x.cray[key]) return '';
+      return '<br>Δ vendor vs Cray: ' + pct(100 * (x.vendor[key] - x.cray[key]) / x.cray[key]) + ' %';
+    }
+
+    function renderBars(el, mode) {
+      var traces = [], layout = {
+        margin: { l: leftMargin, r: 20, t: 40, b: 50 }, height: chartH,
+        hovermode: 'closest', barmode: 'group', showlegend: true,
+        legend: { orientation: 'h', y: -0.15, x: 0, xanchor: 'left', font: { size: 11 } },
+        yaxis: { automargin: true, autorange: 'reversed', categoryorder: 'array', categoryarray: yLabels },
+      };
+      var scale = 1, unit = 'J';
+      if (mode === 'energy') {
+        var maxJ = 0;
+        srcList.forEach(function(src) {
+          rows.forEach(function(r) {
+            var x = vals[src.id][r.key];
+            if (!x) return;
+            ['cray', 'vendor'].forEach(function(api) {
+              if (x[api] && x[api].e != null) maxJ = Math.max(maxJ, x[api].e);
+            });
+          });
+        });
+        scale = maxJ >= 1e6 ? 1e6 : maxJ >= 1000 ? 1000 : 1;
+        unit  = maxJ >= 1e6 ? 'MJ' : maxJ >= 1000 ? 'kJ' : 'J';
+        layout.xaxis = { title: { text: 'Energy [' + unit + ']' }, zeroline: true };
+      } else {
+        layout.xaxis = { title: { text: 'Power [W]' }, zeroline: true };
+      }
+      srcList.forEach(function(src) {
+        ['cray', 'vendor'].forEach(function(api) {
+          var xs = [], cust = [], ep = [], em = [], any = false;
+          rows.forEach(function(r) {
+            var x = vals[src.id][r.key], a = x && x[api];
+            if (mode === 'energy') {
+              if (a && a.e != null) {
+                any = true;
+                var f = _fmtEnergy(a.e);
+                xs.push(a.e / scale);
+                cust.push(f.val + ' ' + f.unit + delta(x, 'e'));
+              } else { xs.push(null); cust.push(null); }
+            } else {
+              if (a && a.avg != null) {
+                any = true;
+                xs.push(a.avg);
+                var mn = a.min != null ? a.min : a.avg, mx = a.max != null ? a.max : a.avg;
+                em.push(a.avg - mn); ep.push(mx - a.avg);
+                cust.push('avg ' + a.avg.toFixed(1) +
+                  (a.min != null ? ' | min ' + mn.toFixed(1) + ' | max ' + mx.toFixed(1) : ' (Σ of device averages)') +
+                  ' W' + delta(x, 'avg'));
+              } else { xs.push(null); em.push(0); ep.push(0); cust.push(null); }
+            }
+          });
+          if (!any) return;
+          var st = apiStyle(src, api);
+          var tr = {
+            type: 'bar', orientation: 'h', name: st.name, x: xs, y: yLabels, marker: st.marker,
+            customdata: cust,
+            hovertemplate: '<b>%{y}</b><br>' + st.name + ': %{customdata}<extra></extra>',
+          };
+          if (mode === 'power') {
+            tr.error_x = { type: 'data', symmetric: false, array: ep, arrayminus: em,
+                           visible: true, color: '#1e293b', thickness: 1.5, width: 4 };
+          }
+          traces.push(tr);
+        });
+      });
+      Plotly.newPlot(el, traces, layout, cfg);
+      _nudgeModebar(el);
+    }
+
+    renderBars(_energyChartBlock(container, 'Energy: Cray PM vs Vendor API'), 'energy');
+    renderBars(_energyChartBlock(container, 'Power: Cray PM vs Vendor API  (avg ± min/max W)'), 'power');
+
+    // ── Time series: Cray accelN_power vs vendor power_usage ──
+    // One chart per node. In comparison mode: one column per source, nodes
+    // aligned by row (i-th node of each source side by side).
+    var tsCols = (multiSrc && srcList.length > 1) ? srcList : [srcList[0] || { id: 's0' }];
+    var tsWrap = document.createElement('div');
+    tsWrap.style.display = 'grid';
+    tsWrap.style.gridTemplateColumns = 'repeat(' + tsCols.length + ', minmax(0, 1fr))';
+    tsWrap.style.gap = '1.5rem';
+    container.appendChild(tsWrap);
+
+    function line(name, tr, color, width, dash, group) {
+      var t = { type: 'scatter', mode: 'lines', name: name, x: tr.x, y: tr.y,
+                line: { color: color, width: width },
+                hovertemplate: name + '<br>t: %{x:.3f} s<br>%{y:.1f} W<extra></extra>' };
+      if (dash) t.line.dash = dash;
+      if (group) t.legendgroup = group;
+      return t;
+    }
+    function findTrace(devkey, metric, sid) {
+      var found = null;
+      PLOTS.forEach(function(p) {
+        if (!found && p.devkey === devkey && p.group === 'power' && p.metric === metric)
+          found = _plotTrace(p, sid);
+      });
+      return found;
+    }
+    function nodeTraces(ns, sid) {
+      var traces = [], ci = 0;
+      crayStats.forEach(function(cs) {
+        if (cs.sourceId !== sid || cs.crayDevkey !== ns.crayDevkey ||
+            cs.kind !== 'component' || !cs.powerTrace) return;
+        var col = _CUSTOM_COLORS[ci++ % _CUSTOM_COLORS.length];
+        traces.push(line('Cray ' + cs.comp, cs.powerTrace, col, 1.5, null, cs.devkey));
+        var vt = cs.vendorDevkey ? findTrace(cs.vendorDevkey, 'power_usage', sid) : null;
+        if (vt) traces.push(line(cs.vendorDevice, vt, col, 1.5, 'dash', cs.devkey));
+      });
+      if (ns.powerTrace) traces.push(line('Cray node (total)', ns.powerTrace, '#94a3b8', 1));
+      // Node power cap only; accelN_power_cap is deliberately not shown.
+      var cap = findTrace(ns.crayDevkey, 'power_cap', sid);
+      if (cap) traces.push(line('Cray node power cap', cap, '#ef4444', 1.5, 'dot'));
+      return traces;
+    }
+
+    var colNodes = tsCols.map(function(src) {
+      return crayStats.filter(function(cs) { return cs.sourceId === src.id && cs.kind === 'node'; });
+    });
+    var nRows = Math.max.apply(null, colNodes.map(function(n) { return n.length; }).concat([0]));
+    // Shared y range so side-by-side columns are directly comparable.
+    var yMax = 0;
+    var cells = colNodes.map(function(nodes, c) {
+      return nodes.map(function(ns) {
+        var tr = nodeTraces(ns, tsCols[c].id);
+        tr.forEach(function(t) {
+          t.y.forEach(function(v) { if (v != null && isFinite(v) && v > yMax) yMax = v; });
+        });
+        return { ns: ns, traces: tr };
+      });
+    });
+    if (tsCols.length > 1) {
+      tsCols.forEach(function(src) {
+        var lbl = document.createElement('div');
+        lbl.className = 'energy-kpi-source-label';
+        lbl.style.borderColor = src.color; lbl.style.color = src.color;
+        var dot = document.createElement('span');
+        dot.className = 'src-dot'; dot.style.background = src.color;
+        lbl.appendChild(dot);
+        lbl.appendChild(document.createTextNode(src.label + ' — Power over Time'));
+        tsWrap.appendChild(lbl);
+      });
+    }
+    for (var r = 0; r < nRows; r++) {
+      cells.forEach(function(col) {
+        var cell = col[r];
+        if (!cell) { tsWrap.appendChild(document.createElement('div')); return; }
+        var ns = cell.ns;
+        var where = ns.rank === 'none' ? ''
+          : '  —  node of ' + (ns.ranks.length > 1 ? 'ranks ' + ns.ranks.join(',') : 'rank ' + ns.rank);
+        var el = _energyChartBlock(tsWrap,
+          'Power over Time' + where + ':  Cray PM (solid) vs Vendor API (dashed)');
+        el.parentNode.style.minWidth = '0';
+        Plotly.newPlot(el, cell.traces, {
+          margin: { l: 65, r: 20, t: 30, b: 50 }, height: 440, hovermode: 'closest',
+          xaxis: { title: { text: 'Time [s]' } },
+          yaxis: { title: { text: 'Power [W]' }, range: yMax > 0 ? [0, yMax * 1.05] : undefined },
+          showlegend: true,
+          legend: { orientation: 'h', y: -0.2, x: 0, xanchor: 'left', font: { size: 11 } },
+        }, cfg);
+        _nudgeModebar(el);
+      });
+    }
+  }
+
   function _buildEnergyDashboard() {
     document.querySelectorAll('.sampler-section').forEach(function(s) { s.style.display = 'none'; });
     var container = document.createElement('div');
@@ -2664,6 +3354,17 @@ _JS_TEMPLATE = """\
     var tabBar  = document.getElementById('view-tabs');
     var refNode = tabBar ? tabBar.nextSibling : document.querySelector('.report-header').nextSibling;
     mainEl.insertBefore(container, refNode);
+
+    if (CRAY.length) {
+      var hasVendor = PLOTS.some(function(p) {
+        return p.group === 'power' &&
+               (p.metric === 'power_total_energy_consumed' || p.metric === 'power_usage');
+      });
+      if (!hasVendor) _energyMode = 'cray';
+      container.appendChild(_energyModeBar(hasVendor));
+      if (_energyMode === 'cray') { _buildCrayEnergy(container); return; }
+      if (_energyMode === 'compare') { _buildCrayVsVendor(container); return; }
+    }
 
     var energyPlots = PLOTS.filter(function(p) {
       return p.group === 'power' && p.metric === 'power_total_energy_consumed';
@@ -3379,6 +4080,7 @@ def build_single_sections(docs: List[Dict[str, Any]]):
     # Keyed per-rank so the same device id on different MPI ranks (e.g. cpu_device
     # on every node) is not mislabeled as a duplicate run.
     device_run_count: Dict[Tuple[str, str], int] = defaultdict(int)
+    cray_lookup = _cray_accel_lookup(docs)
 
     for rank, sampler_key, sampler in iter_samplers(docs):
         device_id = sampler.get("device_identification", "unknown")
@@ -3386,6 +4088,7 @@ def build_single_sections(docs: List[Dict[str, Any]]):
         n = len(time_points) if time_points is not None else 0
 
         metrics, static_info = discover_metrics(sampler, n)
+        static_info += _cray_static_row(cray_lookup, str(rank) if rank is not None else "none", device_id)
 
         # Skip completely empty sampler dicts (no device id, no info, no metrics)
         if not device_id and not static_info and not metrics:
@@ -3572,11 +4275,13 @@ def build_compare_sections(sources: List[Dict[str, Any]]):
     index: Dict[Tuple[str, str], Dict] = {}
 
     for s in sources:
+        cray_lookup = _cray_accel_lookup(s["docs"])
         for rank, sampler_key, sampler in iter_samplers(s["docs"]):
             device_id = sampler.get("device_identification", "unknown")
             time_unit, time_points = get_time_axis(sampler)
             n = len(time_points) if time_points is not None else 0
             metrics, static_info = discover_metrics(sampler, n)
+            static_info += _cray_static_row(cray_lookup, str(rank) if rank is not None else "none", device_id)
             if not device_id and not static_info and not metrics:
                 continue
             rank_str = str(rank) if rank is not None else "none"
@@ -3860,8 +4565,9 @@ def build_html(
         final_views = ([] if has_user_all else _DEFAULT_VIEWS) + views
     else:
         final_views = _DEFAULT_VIEWS
+    cray_js = build_cray_info(sources, plots_js, compare_mode)
     has_energy = any(p["group"] == "power" and p["metric"] == "power_total_energy_consumed"
-                     for p in plots_js)
+                     for p in plots_js) or bool(cray_js)
     if has_energy:
         final_views = final_views + [{"name": "Energy Dashboard", "energy": True,
                                        "include_metrics": "all", "group_by": ["device"],
@@ -3883,6 +4589,7 @@ def build_html(
         .replace("__CUSTOM_PLOTS_JSON__", json.dumps(custom_plots_data))
         .replace("__SOURCES_JSON__", sources_json_str)
         .replace("__COMPARE_MODE__", "true" if compare_mode else "false")
+        .replace("__CRAY_JSON__", json.dumps(cray_js))
         .replace("__PLOTS_JSON__", plots_json_str)
     )
 
