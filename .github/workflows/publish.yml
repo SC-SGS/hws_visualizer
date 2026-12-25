@@ -1,0 +1,95 @@
+name: Publish to PyPI
+
+# Uses PyPI Trusted Publishing (OIDC), no API tokens: the PyPI / TestPyPI projects must list this
+# repository, this workflow file (publish.yml) and the environment (pypi / testpypi) as a trusted
+# publisher.
+on:
+  # pushing a version tag (e.g. v1.0.0) uploads the release to PyPI
+  push:
+    tags: ["v*"]
+    # pushes to main/develop upload to TestPyPI (skipped if that version is already there)
+    branches: [main, develop]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Check that the release tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python -c "import re; print(re.search(r'^__version__ = \"([^\"]+)\"', open('src/hws_visualizer/__init__.py').read(), re.M)[1])")
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Release tag '${GITHUB_REF_NAME}' does not match the package version 'v${version}'."
+            exit 1
+          fi
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  test-dist:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Run the tests against the built wheel
+        run: |
+          python -m pip install dist/*.whl pytest
+          # run from a copy of the tests so the checkout's src/ cannot shadow the installed wheel
+          cp -r tests "${RUNNER_TEMP}/tests"
+          cd "${RUNNER_TEMP}"
+          python -m pytest -p no:cacheprovider tests
+          hws-report tests/fixtures/cpu_single.yaml -o report.html
+
+  publish-testpypi:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: test-dist
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/hws-visualizer
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          # TestPyPI rejects a file that was uploaded already, do not fail if the version did not change
+          skip-existing: true
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-dist
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/hws-visualizer
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

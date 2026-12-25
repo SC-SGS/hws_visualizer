@@ -62,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _print_text(text: str) -> None:
+    """Print, replacing characters the console encoding cannot represent (e.g. on Windows pipes)."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def _error(msg: str) -> None:
     print(f"hws-report: error: {msg}", file=sys.stderr)
 
@@ -99,10 +105,11 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         if summary_mode:
             summary = summarize(runs)
             if args.json:
-                json.dump(summary, sys.stdout, indent=2, ensure_ascii=False, allow_nan=False)
+                # ASCII-only (non-ASCII escaped) so it survives any console/pipe encoding
+                json.dump(summary, sys.stdout, indent=2, allow_nan=False)
                 sys.stdout.write("\n")
             else:
-                print(format_summary(summary))
+                _print_text(format_summary(summary))
         if write_html:
             output = args.output
             if not output:
