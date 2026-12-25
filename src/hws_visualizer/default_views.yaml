@@ -27,6 +27,7 @@ views:
     include_metrics:
       - power.power_usage
       - power.power_total_energy_consumed
+      - power.power_total_energy_consumption
     group_by: [rank, device]
     columns: 2
 

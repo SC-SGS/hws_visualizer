@@ -10,6 +10,12 @@
   var _cardHome = {};
   var _expandSvg = __EXPAND_SVG_JSON__;
   var _customPlots = __CUSTOM_PLOTS_JSON__;
+  // Cumulative energy counters (J): CPUs, NVIDIA and AMD GPUs write
+  // power_total_energy_consumed, Intel GPUs power_total_energy_consumption.
+  var _ENERGY_METRICS = ['power_total_energy_consumed', 'power_total_energy_consumption'];
+  function _isEnergyPlot(p) {
+    return p.group === 'power' && _ENERGY_METRICS.indexOf(p.metric) >= 0;
+  }
   var _CUSTOM_COLORS = ['#6081ff','#f97316','#22c55e','#a855f7','#ef4444','#0ea5e9','#eab308','#ec4899'];
   var _seriesByUnit = {};
   // devkey -> {label, rank}. devkey is the composite (rank, device) filter key;
@@ -1082,13 +1088,15 @@
         if (pwTi < 0) return;
         var pwTr = pw.data[pwTi] || pw.data[0];
         if (!pwTr || !pwTr.y || !pwTr.y.length) return;
-        var s = 0;
+        var s = 0, n = 0;
         pwTr.y.forEach(function(v) {
-          s += v;
+          if (v == null || !isFinite(v)) return;
+          s += v; n++;
           if (v < mn) mn = v;
           if (v > mx) mx = v;
         });
-        sumAvg += s / pwTr.y.length;
+        if (!n) return;
+        sumAvg += s / n;
         cnt++;
       });
       if (!cnt) return { avgPower: null, minPower: null, maxPower: null };
@@ -1103,7 +1111,13 @@
       srcList.forEach(function(sid, ti) {
         var tr = p.data[ti] || p.data[0];
         if (!tr || !tr.y || !tr.y.length) return;
-        var totalEnergy = tr.y[tr.y.length - 1];
+        // Counters are relative to the sampling start: the run energy is the
+        // last finite sample.
+        var totalEnergy = null;
+        for (var k = tr.y.length - 1; k >= 0; k--) {
+          if (tr.y[k] != null && isFinite(tr.y[k])) { totalEnergy = tr.y[k]; break; }
+        }
+        if (totalEnergy === null) return;
         var pw = _powerStats(pwArr, sid);
         energySeen[p.devkey + '|' + p.rank + '|' + sid] = true;
         stats.push({ devkey: p.devkey, device: p.device, rank: p.rank, sourceId: sid,
@@ -1649,7 +1663,7 @@
     var cap = document.createElement('div');
     cap.className = 'energy-mode-caption';
     var txt = {
-      vendor: 'Vendor API samples per device (power_total_energy_consumed / power_usage). ' +
+      vendor: 'Vendor API samples per device (power_total_energy_consumed/_consumption, power_usage). ' +
               'HPE Cray PM counters are not included.',
       cray: 'HPE Cray PM counters. Run energy = counter delta (last − first sample). ' +
             '"node (total)" covers the whole node and includes all components; accelN / cpu / memory ' +
@@ -1801,7 +1815,7 @@
   function _buildCrayVsVendor(container) {
     var crayStats = _computeCrayStats();
     var vendorStats = _computeEnergyStats(
-      PLOTS.filter(function(p) { return p.group === 'power' && p.metric === 'power_total_energy_consumed'; }),
+      PLOTS.filter(_isEnergyPlot),
       PLOTS.filter(function(p) { return p.group === 'power' && p.metric === 'power_usage'; }));
     var hasMpi = crayStats.some(function(s) { return s.rank !== 'none'; });
     var multiSrc = COMPARE_MODE && SOURCES.length > 1;
@@ -2117,8 +2131,7 @@
 
     if (CRAY.length) {
       var hasVendor = PLOTS.some(function(p) {
-        return p.group === 'power' &&
-               (p.metric === 'power_total_energy_consumed' || p.metric === 'power_usage');
+        return _isEnergyPlot(p) || (p.group === 'power' && p.metric === 'power_usage');
       });
       if (!hasVendor) _energyMode = 'cray';
       container.appendChild(_energyModeBar(hasVendor));
@@ -2126,9 +2139,7 @@
       if (_energyMode === 'compare') { _buildCrayVsVendor(container); return; }
     }
 
-    var energyPlots = PLOTS.filter(function(p) {
-      return p.group === 'power' && p.metric === 'power_total_energy_consumed';
-    });
+    var energyPlots = PLOTS.filter(_isEnergyPlot);
     var powerPlots = PLOTS.filter(function(p) {
       return p.group === 'power' && p.metric === 'power_usage';
     });

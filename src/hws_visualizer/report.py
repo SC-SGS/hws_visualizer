@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from ._keys import devkey as _devkey
 from ._keys import metrickey as _metrickey
@@ -20,7 +22,7 @@ from .cray import build_cray_info
 from .cray import cray_accel_lookup as _cray_accel_lookup
 from .cray import cray_static_row as _cray_static_row
 from .figures import build_compare_figure, build_figure
-from .metrics import convert_unit, discover_metrics
+from .metrics import ENERGY_METRICS, convert_unit, discover_metrics
 from .model import Run, load
 from .parser import get_events, get_time_axis, iter_samplers
 from .views import DEFAULT_VIEWS as _DEFAULT_VIEWS
@@ -40,6 +42,26 @@ def _esc(s) -> str:
         .replace(">", "&gt;")
         .replace('"', "&quot;")
     )
+
+
+def _json_for_script(obj: Any) -> str:
+    """JSON for embedding in an inline ``<script>``: ``<``, ``>`` and ``&`` are escaped as
+    ``\\u003c`` etc., so a ``</script>`` in an event name or label cannot end the script."""
+    return (json.dumps(obj)
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def _plotly_cdn_url() -> str:
+    """CDN URL of the plotly.js version bundled with the installed plotly package.
+
+    The figures are generated for that version; ``plotly-latest.min.js`` is frozen at
+    plotly.js 1.58 and does not render them correctly.
+    """
+    try:
+        from plotly.offline import get_plotlyjs_version
+        return f"https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"
+    except (ImportError, AttributeError):  # pragma: no cover - very old plotly
+        return "https://cdn.plot.ly/plotly-2.35.2.min.js"
 
 
 def _get_plotly_js() -> str:
@@ -142,8 +164,8 @@ _SOURCE_COLORS = ['#6081ff', '#f97316', '#22c55e', '#a855f7',
                   '#ef4444', '#0ea5e9', '#eab308', '#ec4899']
 
 
-def load_custom_plots(path: str, plots_js: list[Dict],
-                      sources: Optional[list[Dict]] = None) -> list[Dict]:
+def load_custom_plots(path: str, plots_js: list[dict[str, Any]],
+                      sources: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Load a custom_plots.json and resolve series to current plotIds.
 
     In comparison mode each series also carries a `source` (source id); labels
@@ -159,22 +181,40 @@ def load_custom_plots(path: str, plots_js: list[Dict],
         prefix = f"{source_labels.get(source_id, source_id)} · " if compare_mode else ""
         return f"{prefix}{s['device']}{rank_str} · {s['metric']}"
 
+    plot_sources = {p["id"]: p.get("sources") for p in plots_js}
+
+    def _rank(r: Any) -> str:
+        # Exports write the rank as a string ("none", "0", ...); accept hand-written ints too.
+        return "none" if r is None or r == "" else str(r)
+
+    def _source(s: dict[str, Any], plot_id: str) -> str | None:
+        sid = str(s.get("source", "s0"))
+        if not compare_mode:
+            return "s0"  # a single-file report has one source, whatever the export said
+        return sid if sid in (plot_sources.get(plot_id) or []) else None
+
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        data = {}
     result = []
     for cp in data.get("custom_plots", []):
         entry: dict[str, Any] = {
             "unit": None, "title": cp.get("title", ""), "series": [], "eventSeries": [],
         }
         for s in cp.get("series", []):
-            key = (s.get("group", ""), s.get("metric", ""), s.get("device", ""), s.get("rank") or "none")
+            key = (s.get("group", ""), s.get("metric", ""), s.get("device", ""), _rank(s.get("rank")))
             plot_id = lookup.get(key)
             if not plot_id:
-                print(f"Warning: series not found in data: {key}, skipping.")
+                print(f"Warning: series not found in data: {key}, skipping.", file=sys.stderr)
+                continue
+            source_id = _source(s, plot_id)
+            if source_id is None:
+                print(f"Warning: series {key} has no data in source {s.get('source')!r}, skipping.",
+                      file=sys.stderr)
                 continue
             if entry["unit"] is None:
                 entry["unit"] = next(p["unit"] for p in plots_js if p["id"] == plot_id)
-            source_id = s.get("source", "s0")
             entry["series"].append({
                 "plotId": plot_id,
                 "sourceId": source_id,
@@ -184,10 +224,11 @@ def load_custom_plots(path: str, plots_js: list[Dict],
         if not entry["series"]:
             continue
         for es in cp.get("event_series", []):
-            key = (es.get("group", ""), es.get("metric", ""), es.get("device", ""), es.get("rank") or "none")
+            key = (es.get("group", ""), es.get("metric", ""), es.get("device", ""), _rank(es.get("rank")))
             plot_id = lookup.get(key)
-            if plot_id:
-                entry["eventSeries"].append(f"{plot_id}@{es.get('source', 's0')}")
+            source_id = _source(es, plot_id) if plot_id else None
+            if plot_id and source_id:
+                entry["eventSeries"].append(f"{plot_id}@{source_id}")
         result.append(entry)
     return result
 
@@ -205,7 +246,7 @@ def build_single_sections(docs: list[dict[str, Any]]):
     group_metrics: dict[str, set[str]] = defaultdict(set)
     all_ranks_with_data: set[str] = set()
 
-    plots_js: list[Dict] = []
+    plots_js: list[dict[str, Any]] = []
     sections_html: list[str] = []
     pid = 0
 
@@ -247,7 +288,7 @@ def build_single_sections(docs: list[dict[str, Any]]):
         dev_name = next((v for g, k, v in static_info if k == "name"), "")
 
         # Static info table
-        by_group_static: dict[str, List] = defaultdict(list)
+        by_group_static: dict[str, list[Any]] = defaultdict(list)
         for g, k, v in static_info:
             by_group_static[g].append((k, v))
         static_rows = "".join(
@@ -276,7 +317,7 @@ def build_single_sections(docs: list[dict[str, Any]]):
         )
 
         # Plot cards, grouped by metric group
-        by_gm: dict[str, List] = defaultdict(list)
+        by_gm: dict[str, list[Any]] = defaultdict(list)
         for group, metric, unit, values in metrics:
             group_metrics[group].add(metric)
             by_gm[group].append((metric, unit, values))
@@ -352,7 +393,7 @@ def build_compare_sections(sources: list[dict[str, Any]]):
 
     # Index samplers across all sources, keyed by (device_id, rank_str).
     order: list[tuple[str, str]] = []
-    index: dict[tuple[str, str], Dict] = {}
+    index: dict[tuple[str, str], dict[str, Any]] = {}
 
     for s in sources:
         cray_lookup = _cray_accel_lookup(s["docs"])
@@ -400,7 +441,7 @@ def build_compare_sections(sources: list[dict[str, Any]]):
             "key": _devkey(rank_str, device_id),
         })
 
-    plots_js: list[Dict] = []
+    plots_js: list[dict[str, Any]] = []
     sections_html: list[str] = []
     pid = 0
 
@@ -428,7 +469,7 @@ def build_compare_sections(sources: list[dict[str, Any]]):
             dur_str = f"{dur:.3f} {time_unit or 's'}"
         dev_name = next((v for g, k, v in static_info if k == "name"), "")
 
-        by_group_static: dict[str, List] = defaultdict(list)
+        by_group_static: dict[str, list[Any]] = defaultdict(list)
         for g, k, v in static_info:
             by_group_static[g].append((k, v))
         static_rows = "".join(
@@ -474,9 +515,9 @@ def build_compare_sections(sources: list[dict[str, Any]]):
                 plot_id = f"p{pid}"
                 metric_key = _metrickey(group, metric)
                 unit = gm_unit[(group, metric)]
-                card_series: list[Dict] = []
+                card_series: list[dict[str, Any]] = []
                 present_sources: list[str] = []
-                events_by_source: dict[str, List] = {}
+                events_by_source: dict[str, list[Any]] = {}
                 for s in sources:
                     sd = entry["sources"].get(s["id"])
                     if not sd or (group, metric) not in sd["metrics"]:
@@ -547,10 +588,10 @@ def build_compare_sections(sources: list[dict[str, Any]]):
 def build_html(
     input_path: str,
     sources: list[dict[str, Any]],
-    title: Optional[str] = None,
+    title: str | None = None,
     embed_plotly: bool = True,
-    views: Optional[list[Dict]] = None,
-    custom_plots_path: Optional[str] = None,
+    views: list[dict[str, Any]] | None = None,
+    custom_plots_path: str | None = None,
 ) -> str:
     if title is None:
         title = f"hws Report: {os.path.basename(input_path)}"
@@ -632,13 +673,13 @@ def build_html(
             '</div>'
         )
 
-    sources_json_str = json.dumps(
+    sources_json_str = _json_for_script(
         [{"id": s["id"], "label": s["label"], "color": s["color"]} for s in sources]
     )
 
     n_samplers = len(sections_html)
     n_plots = len(plots_js)
-    plots_json_str = json.dumps(plots_js)
+    plots_json_str = _json_for_script(plots_js)
 
     if views:
         has_user_all = any(v["name"].lower() == "all" for v in views)
@@ -646,7 +687,7 @@ def build_html(
     else:
         final_views = _DEFAULT_VIEWS
     cray_js = build_cray_info(sources, plots_js, compare_mode)
-    has_energy = any(p["group"] == "power" and p["metric"] == "power_total_energy_consumed"
+    has_energy = any(p["group"] == "power" and p["metric"] in ENERGY_METRICS
                      for p in plots_js) or bool(cray_js)
     if has_energy:
         final_views = final_views + [{"name": "Energy Dashboard", "energy": True,
@@ -656,22 +697,24 @@ def build_html(
                                    "include_metrics": "all", "group_by": ["device"],
                                    "columns": None, "utility": True}]
     show_view_tabs = len(final_views) > 1
-    views_json_str = json.dumps(final_views)
+    views_json_str = _json_for_script(final_views)
 
-    custom_plots_data: list[Dict] = []
+    custom_plots_data: list[dict[str, Any]] = []
     if custom_plots_path:
         custom_plots_data = load_custom_plots(custom_plots_path, plots_js, sources)
 
-    app_js = (
-        _JS_TEMPLATE
-        .replace("__VIEWS_JSON__", views_json_str)
-        .replace("__EXPAND_SVG_JSON__", json.dumps(_EXPAND_SVG))
-        .replace("__CUSTOM_PLOTS_JSON__", json.dumps(custom_plots_data))
-        .replace("__SOURCES_JSON__", sources_json_str)
-        .replace("__COMPARE_MODE__", "true" if compare_mode else "false")
-        .replace("__CRAY_JSON__", json.dumps(cray_js))
-        .replace("__PLOTS_JSON__", plots_json_str)
-    )
+    # Single pass, so a placeholder-like string inside the data (e.g. a view
+    # named "__PLOTS_JSON__") is never substituted.
+    substitutions = {
+        "__VIEWS_JSON__": views_json_str,
+        "__EXPAND_SVG_JSON__": _json_for_script(_EXPAND_SVG),
+        "__CUSTOM_PLOTS_JSON__": _json_for_script(custom_plots_data),
+        "__SOURCES_JSON__": sources_json_str,
+        "__COMPARE_MODE__": "true" if compare_mode else "false",
+        "__CRAY_JSON__": _json_for_script(cray_js),
+        "__PLOTS_JSON__": plots_json_str,
+    }
+    app_js = re.sub("|".join(substitutions), lambda m: substitutions[m.group(0)], _JS_TEMPLATE)
 
     def _tab_btn(i: int, v: dict) -> str:
         spacer = ('<span class="tab-spacer"></span>'
@@ -689,9 +732,7 @@ def build_html(
     if embed_plotly:
         plotly_script = f"<script>\n{_get_plotly_js()}\n</script>"
     else:
-        plotly_script = (
-            '<script src="https://cdn.plot.ly/plotly-latest.min.js"></script>'
-        )
+        plotly_script = f'<script src="{_plotly_cdn_url()}" charset="utf-8"></script>'
 
     return (
         "<!DOCTYPE html>\n"
