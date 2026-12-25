@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hws-visualizer"
+dynamic = ["version"]
+description = "Interactive, self-contained HTML reports (and compact summaries) of hws hardware sampling YAML output (clock frequencies, power, energy, temperatures, memory of CPUs and GPUs)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Tim Thüring" },
+    { name = "Alexander Van Craen" },
+    { name = "Marcel Breyer" },
+]
+maintainers = [
+    { name = "University of Stuttgart IPVS - SC", email = "sc@ipvs.uni-stuttgart.de" },
+]
+requires-python = ">=3.12"
+dependencies = [
+    "plotly>=6.8.0",
+    "PyYAML>=6.0.3",
+]
+keywords = ["hws", "hardware", "sampling", "performance", "monitoring", "power", "energy", "temperature",
+            "clock", "frequency", "memory", "gpu", "hpc", "visualization", "plotly", "report"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Topic :: System :: Monitoring",
+    "Topic :: System :: Hardware",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+homepage = "https://github.com/SC-SGS/hws_visualizer"
+repository = "https://github.com/SC-SGS/hws_visualizer.git"
+issues = "https://github.com/SC-SGS/hws_visualizer/issues"
+changelog = "https://github.com/SC-SGS/hws_visualizer/blob/main/CHANGELOG.md"
+hws = "https://github.com/SC-SGS/hardware_sampling"
+
+[project.scripts]
+hws-report = "hws_visualizer.cli:main"
+
+[tool.hatch.version]
+path = "src/hws_visualizer/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hws_visualizer"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/hws_visualizer",
+    "tests",
+    "hws-report.py",
+    "README.md",
+    "CHANGELOG.md",
+    "CITATION.cff",
+    "LICENSE",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

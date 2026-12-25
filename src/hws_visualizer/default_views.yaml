@@ -1,5 +1,6 @@
 # Default focused views for hws-report.
-# Use with: python hws-report.py data.yaml --view-config default_views.yaml
+# Loaded automatically when no --view-config is given. Copy and edit it, then use:
+#   hws-report data.yaml --view-config my_views.yaml
 #
 # Each view picks the most important metrics for a topic and groups them
 # by metric so the same measurement across all devices appears side by side.
