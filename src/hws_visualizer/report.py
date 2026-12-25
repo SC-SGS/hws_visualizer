@@ -64,6 +64,24 @@ def _plotly_cdn_url() -> str:
         return "https://cdn.plot.ly/plotly-2.35.2.min.js"
 
 
+def _hoist_template(plots_js: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Remove the (identical) Plotly template from every plot layout and return it once.
+
+    plotly.py embeds the full default template (~7 KB) in every figure; the JS side puts the
+    shared object back into each layout, so the rendering is unchanged but the report shrinks.
+    """
+    template = None
+    for p in plots_js:
+        t = p["layout"].get("template")
+        if t is None:
+            continue
+        if template is None:
+            template = t
+        if t == template:
+            del p["layout"]["template"]
+    return template
+
+
 def _get_plotly_js() -> str:
     try:
         import plotly.offline as plo
@@ -679,6 +697,7 @@ def build_html(
 
     n_samplers = len(sections_html)
     n_plots = len(plots_js)
+    template = _hoist_template(plots_js)
     plots_json_str = _json_for_script(plots_js)
 
     if views:
@@ -713,6 +732,7 @@ def build_html(
         "__COMPARE_MODE__": "true" if compare_mode else "false",
         "__CRAY_JSON__": _json_for_script(cray_js),
         "__PLOTS_JSON__": plots_json_str,
+        "__TEMPLATE_JSON__": _json_for_script(template),
     }
     app_js = re.sub("|".join(substitutions), lambda m: substitutions[m.group(0)], _JS_TEMPLATE)
 

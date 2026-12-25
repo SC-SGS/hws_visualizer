@@ -4,6 +4,14 @@
   var SOURCES = __SOURCES_JSON__;
   var COMPARE_MODE = __COMPARE_MODE__;
   var CRAY = __CRAY_JSON__;
+  // The Plotly template shared by all overview plots is emitted once (see
+  // _hoist_template in report.py) and put back into every layout here.
+  var TEMPLATE = __TEMPLATE_JSON__;
+  if (TEMPLATE) {
+    PLOTS.forEach(function(p) {
+      if (p.layout && !p.layout.template) p.layout.template = TEMPLATE;
+    });
+  }
   var _sourceById = {};
   SOURCES.forEach(function(s) { _sourceById[s.id] = s; });
   var _activeViewIdx = 0;
